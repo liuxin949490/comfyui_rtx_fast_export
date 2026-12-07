@@ -1,0 +1,3 @@
+PyNvVideoCodec>=2.2.4
+# Optional: required only for RTX SuperRes nodes (RTXSuperResVideoExport / RIFE_RTXSuperResVideoExport)
+nvidia-vfx
