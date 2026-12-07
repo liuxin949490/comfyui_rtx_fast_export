@@ -38,6 +38,17 @@ except Exception:
     nvc = None
 
 
+_NVENC_AVAILABLE: bool | None = None
+
+
+def _get_cpu_threads() -> int:
+    raw = os.environ.get("COMFYUI_MAX_CPU_THREADS", "16")
+    try:
+        return max(1, int(raw))
+    except Exception:
+        return 16
+
+
 class _NvTensor(torch.Tensor):
     """Lightweight Tensor subclass bridging PyTorch 2.9 keyword-only __dlpack__(*, stream=...)
     to PyNvVideoCodec's positional __dlpack__(stream) call without mutating global torch.Tensor."""
@@ -163,7 +174,9 @@ class _GPUMuxSession:
         preset: str,
         audio=None,
         audio_bitrate: str = "192k",
+        encoder_backend: str = "auto",
     ):
+        global _NVENC_AVAILABLE
         self.device = device
         self.ow = ow
         self.oh = oh
@@ -189,23 +202,69 @@ class _GPUMuxSession:
         self.nv12_buf = torch.empty((oh * 3 // 2, ow), device=device, dtype=torch.uint8)
         self.nv12_wrapped = self.nv12_buf.as_subclass(_NvTensor)
 
-        enc_kwargs = {
-            "codec": codec,
-            "preset": preset,
-            "tuning_info": "high_quality",
-            "rc": "constqp",
-            "constqp": str(int(cq)),
-            "fps": str(fps_int),
-            "bf": "0",
-            "cudastream": stream_ptr,
-        }
-        self.encoder = nvc.CreateEncoder(ow, oh, "NV12", False, **enc_kwargs)
+        backend = (encoder_backend or "auto").strip().lower()
+        self.encoder = None
+        self.use_nvenc = False
+
+        if backend == "nvenc":
+            if nvc is None:
+                raise RuntimeError("PyNvVideoCodec is not installed. Run: pip install PyNvVideoCodec")
+            enc_kwargs = {
+                "codec": codec,
+                "preset": preset,
+                "tuning_info": "high_quality",
+                "rc": "constqp",
+                "constqp": str(int(cq)),
+                "fps": str(fps_int),
+                "bf": "0",
+                "cudastream": stream_ptr,
+            }
+            self.encoder = nvc.CreateEncoder(ow, oh, "NV12", False, **enc_kwargs)
+            _NVENC_AVAILABLE = True
+            self.use_nvenc = True
+        elif backend == "auto":
+            if nvc is None:
+                _NVENC_AVAILABLE = False
+            elif _NVENC_AVAILABLE is not False:
+                enc_kwargs = {
+                    "codec": codec,
+                    "preset": preset,
+                    "tuning_info": "high_quality",
+                    "rc": "constqp",
+                    "constqp": str(int(cq)),
+                    "fps": str(fps_int),
+                    "bf": "0",
+                    "cudastream": stream_ptr,
+                }
+                try:
+                    self.encoder = nvc.CreateEncoder(ow, oh, "NV12", False, **enc_kwargs)
+                    _NVENC_AVAILABLE = True
+                    self.use_nvenc = True
+                except Exception as exc:
+                    _NVENC_AVAILABLE = False
+                    logger.warning(
+                        "[comfyui_rtx_fast_export] NVENC unavailable (%s); caching _NVENC_AVAILABLE=False and falling back to PyAV libx264/libx265.",
+                        exc,
+                    )
 
         self.container = av.open(self.final_path, mode="w", options={"movflags": "+faststart"})
-        self.vstream = self.container.add_stream(codec, rate=fps_frac)
-        self.vstream.width = ow
-        self.vstream.height = oh
-        self.vstream.pix_fmt = "nv12"
+        if self.use_nvenc:
+            self.vstream = self.container.add_stream(codec, rate=fps_frac)
+            self.vstream.width = ow
+            self.vstream.height = oh
+            self.vstream.pix_fmt = "nv12"
+        else:
+            sw_codec = "libx265" if codec == "hevc" else "libx264"
+            self.vstream = self.container.add_stream(sw_codec, rate=fps_frac)
+            self.vstream.width = ow
+            self.vstream.height = oh
+            self.vstream.pix_fmt = "yuv420p"
+            self.vstream.options = {
+                "preset": "veryfast",
+                "crf": str(int(cq)),
+                "threads": str(_get_cpu_threads()),
+            }
+
         self.vstream.time_base = self.src_tb
         self.vstream.color_range = 1        # TV (limited 16..235)
         self.vstream.colorspace = 1         # bt709
@@ -256,10 +315,25 @@ class _GPUMuxSession:
 
     def encode_rgb_chw(self, rgb_chw_f32: torch.Tensor) -> None:
         _rgb_chw_to_nv12_bt709(rgb_chw_f32, self.nv12_buf)
-        self._mux_encoded(self.encoder.Encode(self.nv12_wrapped))
+        if self.use_nvenc:
+            self._mux_encoded(self.encoder.Encode(self.nv12_wrapped))
+        else:
+            nv12_np = self.nv12_buf.cpu().numpy()
+            vframe = av.VideoFrame.from_ndarray(nv12_np, format="nv12")
+            vframe.pts = self.pts
+            vframe.time_base = self.src_tb
+            vframe.color_range = 1
+            vframe.colorspace = 1
+            self.pts += 1
+            for pkt in self.vstream.encode(vframe):
+                self.container.mux(pkt)
 
     def finish(self) -> None:
-        self._mux_encoded(self.encoder.EndEncode())
+        if self.use_nvenc:
+            self._mux_encoded(self.encoder.EndEncode())
+        else:
+            for pkt in self.vstream.encode(None):
+                self.container.mux(pkt)
         if self.astream is not None and self.audio_arr is not None:
             aframe = av.AudioFrame.from_ndarray(
                 self.audio_arr,
@@ -340,6 +414,7 @@ class RTXSuperResVideoExport:
             "optional": {
                 "audio": ("AUDIO",),
                 "audio_bitrate": ("STRING", {"default": "192k"}),
+                "encoder_backend": (["auto", "nvenc", "libx264"], {"default": "auto"}),
             },
         }
 
@@ -350,7 +425,7 @@ class RTXSuperResVideoExport:
     CATEGORY = "video/export"
     DESCRIPTION = (
         "Zero-copy GPU pipeline: chunked H2D -> NVIDIA RTX Video Super Resolution -> GPU BT.709 NV12 -> "
-        "PyNvVideoCodec hardware NVENC -> direct PyAV MP4+AAC mux (zero upscaled CPU allocation, zero temp files)."
+        "PyNvVideoCodec hardware NVENC (with cached auto-fallback to PyAV libx264/libx265) -> direct PyAV MP4+AAC mux."
     )
 
     def execute(
@@ -367,10 +442,8 @@ class RTXSuperResVideoExport:
         save_output: bool,
         audio=None,
         audio_bitrate: str = "192k",
+        encoder_backend: str = "auto",
     ):
-        if nvc is None:
-            raise RuntimeError("PyNvVideoCodec is not installed. Run: pip install PyNvVideoCodec")
-
         device = comfy.model_management.get_torch_device()
         if device.type != "cuda":
             raise RuntimeError("RTXSuperResVideoExport requires a CUDA device.")
@@ -395,6 +468,7 @@ class RTXSuperResVideoExport:
             preset=preset,
             audio=audio,
             audio_bitrate=audio_bitrate,
+            encoder_backend=encoder_backend,
         )
 
         chunk_size = 16
@@ -467,6 +541,7 @@ class RIFE_RTXSuperResVideoExport:
             "optional": {
                 "audio": ("AUDIO",),
                 "audio_bitrate": ("STRING", {"default": "192k"}),
+                "encoder_backend": (["auto", "nvenc", "libx264"], {"default": "auto"}),
             },
         }
 
@@ -477,8 +552,8 @@ class RIFE_RTXSuperResVideoExport:
     CATEGORY = "video/export"
     DESCRIPTION = (
         "3-in-1 Zero-Copy GPU Pipeline: GPU RIFE Interpolation (m=64 align, feature reuse, channels_last, "
-        "torch.compile CUDA Graphs) -> NVIDIA RTX Video Super Resolution -> GPU BT.709 NV12 -> "
-        "PyNvVideoCodec NVENC -> direct PyAV MP4+AAC mux."
+        "torch.compile) -> NVIDIA RTX Video Super Resolution -> GPU BT.709 NV12 -> "
+        "PyNvVideoCodec NVENC (auto-fallback to PyAV libx264/libx265) -> direct PyAV MP4+AAC mux."
     )
 
     def execute(
@@ -500,10 +575,8 @@ class RIFE_RTXSuperResVideoExport:
         save_output: bool,
         audio=None,
         audio_bitrate: str = "192k",
+        encoder_backend: str = "auto",
     ):
-        if nvc is None:
-            raise RuntimeError("PyNvVideoCodec is not installed. Run: pip install PyNvVideoCodec")
-
         device = comfy.model_management.get_torch_device()
         if device.type != "cuda":
             raise RuntimeError("RIFE_RTXSuperResVideoExport requires a CUDA device.")
@@ -551,6 +624,7 @@ class RIFE_RTXSuperResVideoExport:
             preset=preset,
             audio=audio,
             audio_bitrate=audio_bitrate,
+            encoder_backend=encoder_backend,
         )
 
         groups = _partition_rife_steps(steps, max_span=max(1, int(rife_batch_size)))
@@ -711,6 +785,7 @@ class RIFE_GPUVideoExport:
             "optional": {
                 "audio": ("AUDIO",),
                 "audio_bitrate": ("STRING", {"default": "192k"}),
+                "encoder_backend": (["auto", "nvenc", "libx264"], {"default": "auto"}),
             },
         }
 
@@ -721,7 +796,7 @@ class RIFE_GPUVideoExport:
     CATEGORY = "video/export"
     DESCRIPTION = (
         "2-in-1 Zero-Copy GPU Pipeline (no RTX SuperRes): GPU RIFE Interpolation (m=64 align, feature reuse, "
-        "channels_last) -> GPU BT.709 NV12 -> PyNvVideoCodec NVENC -> direct PyAV MP4+AAC mux."
+        "channels_last) -> GPU BT.709 NV12 -> PyNvVideoCodec NVENC (auto-fallback to PyAV libx264/libx265) -> direct PyAV MP4+AAC mux."
     )
 
     def execute(
@@ -740,6 +815,7 @@ class RIFE_GPUVideoExport:
         save_output: bool,
         audio=None,
         audio_bitrate: str = "192k",
+        encoder_backend: str = "auto",
     ):
         return RIFE_RTXSuperResVideoExport().execute(
             images=images,
@@ -759,6 +835,7 @@ class RIFE_GPUVideoExport:
             save_output=save_output,
             audio=audio,
             audio_bitrate=audio_bitrate,
+            encoder_backend=encoder_backend,
         )
 
 
