@@ -189,10 +189,14 @@ class _GPUMuxSession:
         )
         os.makedirs(full_output_folder, exist_ok=True)
         has_audio = audio is not None and isinstance(audio, dict) and "waveform" in audio
-        suffix = "-audio.mp4" if has_audio else ".mp4"
-        self.final_filename = f"{filename}_{counter:05}{suffix}"
+        suffix = "_audio.mp4" if has_audio else "_.mp4"
+        while True:
+            self.final_filename = f"{filename}_{counter:05}{suffix}"
+            self.final_path = os.path.join(full_output_folder, self.final_filename)
+            if not os.path.exists(self.final_path):
+                break
+            counter += 1
         self.subfolder = subfolder
-        self.final_path = os.path.join(full_output_folder, self.final_filename)
 
         stream_ptr = torch.cuda.current_stream(device).cuda_stream
         fps_frac = Fraction(round(float(frame_rate) * 1000), 1000)
