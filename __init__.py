@@ -13,6 +13,8 @@ from __future__ import annotations
 from fractions import Fraction
 import logging
 import os
+import subprocess
+import sys
 
 import av
 import numpy as np
@@ -39,6 +41,107 @@ except Exception:
 
 
 _NVENC_AVAILABLE: bool | None = None
+_NVENC_PROBE_CACHE: dict[tuple[int, str], tuple[bool, str]] = {}
+
+# Run PyNvVideoCodec capability check in a disposable child process so an
+# NV_ENC_ERR_UNSUPPORTED_DEVICE failure cannot poison ComfyUI's CUDA context.
+_NVENC_PROBE_CODE = (
+    "import sys, PyNvVideoCodec as nvc\n"
+    "gpu_id = int(sys.argv[1])\n"
+    "codec = sys.argv[2]\n"
+    "enc = nvc.CreateEncoder("
+    "256, 256, 'NV12', False, gpuid=gpu_id, codec=codec, preset='P4', "
+    "tuning_info='high_quality', rc='constqp', constqp='25', fps='24', bf='0')\n"
+    "enc.EndEncode()\n"
+    "print('NVENC_OK')\n"
+)
+
+
+def _probe_nvenc_isolated(device: torch.device, codec: str) -> tuple[bool, str]:
+    global _NVENC_AVAILABLE
+    if device.index is not None:
+        gpu_id = int(device.index)
+    elif torch.cuda.is_available():
+        gpu_id = int(torch.cuda.current_device())
+    else:
+        gpu_id = 0
+
+    cache_key = (gpu_id, codec)
+    cached = _NVENC_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if nvc is None:
+        res = (False, "PyNvVideoCodec is not installed")
+        _NVENC_PROBE_CACHE[cache_key] = res
+        _NVENC_AVAILABLE = False
+        return res
+
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _NVENC_PROBE_CODE, str(gpu_id), codec],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        reason = "isolated NVENC probe timed out after 15s"
+        res = (False, reason)
+        _NVENC_PROBE_CACHE[cache_key] = res
+        _NVENC_AVAILABLE = False
+        logger.warning(
+            "[comfyui_rtx_fast_export] NVENC unavailable on gpu %d (%s) via isolated probe (%s); caching _NVENC_AVAILABLE=False and falling back to PyAV libx264/libx265.",
+            gpu_id,
+            codec,
+            reason,
+        )
+        return res
+    except Exception as exc:
+        reason = f"isolated probe error: {exc}"[:400]
+        res = (False, reason)
+        _NVENC_PROBE_CACHE[cache_key] = res
+        _NVENC_AVAILABLE = False
+        logger.warning(
+            "[comfyui_rtx_fast_export] NVENC unavailable on gpu %d (%s) via isolated probe (%s); caching _NVENC_AVAILABLE=False and falling back to PyAV libx264/libx265.",
+            gpu_id,
+            codec,
+            reason,
+        )
+        return res
+
+    if proc.returncode == 0 and "NVENC_OK" in proc.stdout:
+        res = (True, "ok")
+        _NVENC_PROBE_CACHE[cache_key] = res
+        _NVENC_AVAILABLE = True
+        return res
+
+    raw_reason = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    reason = " | ".join(line.strip() for line in raw_reason.splitlines() if line.strip())[:400]
+    if "OUT_OF_MEMORY" in reason.upper():
+        logger.warning(
+            "[comfyui_rtx_fast_export] transient OOM during isolated NVENC probe on gpu %d (%s): %s; falling back to PyAV for this export without permanently disabling NVENC.",
+            gpu_id,
+            codec,
+            reason,
+        )
+        return (False, reason)
+
+    res = (False, reason)
+    _NVENC_PROBE_CACHE[cache_key] = res
+    _NVENC_AVAILABLE = False
+    logger.warning(
+        "[comfyui_rtx_fast_export] NVENC unavailable on gpu %d (%s) via isolated probe (%s); caching _NVENC_AVAILABLE=False and falling back to PyAV libx264/libx265.",
+        gpu_id,
+        codec,
+        reason,
+    )
+    return res
 
 
 def _get_cpu_threads() -> int:
@@ -210,41 +313,36 @@ class _GPUMuxSession:
         self.encoder = None
         self.use_nvenc = False
 
+        enc_kwargs = {
+            "codec": codec,
+            "preset": preset,
+            "tuning_info": "high_quality",
+            "rc": "constqp",
+            "constqp": str(int(cq)),
+            "fps": str(fps_int),
+            "bf": "0",
+            "cudastream": stream_ptr,
+        }
+
         if backend == "nvenc":
             if nvc is None:
                 raise RuntimeError("PyNvVideoCodec is not installed. Run: pip install PyNvVideoCodec")
-            enc_kwargs = {
-                "codec": codec,
-                "preset": preset,
-                "tuning_info": "high_quality",
-                "rc": "constqp",
-                "constqp": str(int(cq)),
-                "fps": str(fps_int),
-                "bf": "0",
-                "cudastream": stream_ptr,
-            }
+            ok, reason = _probe_nvenc_isolated(device, codec)
+            if not ok:
+                raise RuntimeError(f"NVENC unavailable on gpu {device} ({codec}): {reason}")
             self.encoder = nvc.CreateEncoder(ow, oh, "NV12", False, **enc_kwargs)
             _NVENC_AVAILABLE = True
             self.use_nvenc = True
         elif backend == "auto":
-            if nvc is None:
-                _NVENC_AVAILABLE = False
-            elif _NVENC_AVAILABLE is not False:
-                enc_kwargs = {
-                    "codec": codec,
-                    "preset": preset,
-                    "tuning_info": "high_quality",
-                    "rc": "constqp",
-                    "constqp": str(int(cq)),
-                    "fps": str(fps_int),
-                    "bf": "0",
-                    "cudastream": stream_ptr,
-                }
+            ok, _ = _probe_nvenc_isolated(device, codec)
+            if ok:
                 try:
                     self.encoder = nvc.CreateEncoder(ow, oh, "NV12", False, **enc_kwargs)
                     _NVENC_AVAILABLE = True
                     self.use_nvenc = True
                 except Exception as exc:
+                    gpu_id = int(device.index) if device.index is not None else 0
+                    _NVENC_PROBE_CACHE[(gpu_id, codec)] = (False, str(exc))
                     _NVENC_AVAILABLE = False
                     logger.warning(
                         "[comfyui_rtx_fast_export] NVENC unavailable (%s); caching _NVENC_AVAILABLE=False and falling back to PyAV libx264/libx265.",
